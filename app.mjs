@@ -385,8 +385,8 @@ function itemForm(program, item) {
   const owner = select('مسئول', data.owners.map(name => ({ title: name, value: name })));
   const notes = input('توضیحات داخلی (اختیاری)', item?.notes, { max: 600, multiline: true });
   const another = check('ثبت خروجی دیگری از همین نوع');
-  const fields = [type.field, ...(!item ? [owner.field] : []), ...(section === 'archive' ? [detail.field] : []), notes.field,
-    ...(section === 'outputs' ? [another.field] : [])];
+  const fields = [type.field, ...(!item ? [owner.field] : []),
+    ...(section === 'archive' ? [detail.field] : [notes.field, another.field])];
   const back = item ? () => itemView(program, item) : () => programView(program);
   formScreen(item ? 'ویرایش ' + typeLabel : 'افزودن ' + labels[section], back, fields, async () => {
     const category = type.control.value;
