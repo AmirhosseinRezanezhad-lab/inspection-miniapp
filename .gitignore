@@ -1,0 +1,7 @@
+*
+!.gitignore
+!index.html
+!app.mjs
+!codec.mjs
+!styles.css
+!sw.js

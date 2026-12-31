@@ -1,0 +1,475 @@
+import { decrypt, encrypt } from './codec.mjs';
+
+const app = document.querySelector('#app');
+const notice = document.querySelector('#notice');
+const lockButton = document.querySelector('#lock');
+const bale = window.Bale?.WebApp;
+const cacheKey = 'inspection.snapshot.v1';
+const draftsKey = 'inspection.drafts.v1';
+const fa = new Intl.NumberFormat('fa-IR');
+const faDigits = value => String(value).replace(/\d/g, digit => '۰۱۲۳۴۵۶۷۸۹'[Number(digit)]);
+const labels = { archive: 'آرشیو', outputs: 'خروجی برنامه' };
+const groups = { 1: 'خروجی‌های رسانه‌ای', 2: 'خروجی‌های مالی', 3: 'سایر خروجی‌ها' };
+const empty = { programs: [], items: [], catalog: [], units: [], owners: [], receipts: [] };
+let data = empty;
+let key = '';
+let drafts = [];
+let kind = 'outputs';
+let search = '';
+let onlyMissing = false;
+let toastTimer;
+
+try { bale?.ready(); } catch { /* The app also runs in a regular browser. */ }
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+
+function el(tag, text = '', classes = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = classes;
+  return node;
+}
+
+function wrap(classes, ...children) {
+  const node = el('div', '', classes);
+  node.append(...children);
+  return node;
+}
+
+function button(text, action, style = '') {
+  const control = el('button', text, style);
+  control.type = 'button';
+  control.addEventListener('click', action);
+  return control;
+}
+
+function notify(text) {
+  notice.hidden = false;
+  notice.textContent = text;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { notice.hidden = true; }, 6500);
+}
+
+function screen(...children) {
+  app.replaceChildren(wrap('stack', ...children));
+  window.scrollTo(0, 0);
+}
+
+function heading(title, back) {
+  return wrap('line', el('h1', title), ...(back ? [button('بازگشت', back)] : []));
+}
+
+function input(label, value = '', options = {}) {
+  const control = el(options.multiline ? 'textarea' : 'input');
+  if (!options.multiline) control.type = options.type ?? 'text';
+  control.value = value;
+  if (options.max) control.maxLength = options.max;
+  if (options.dir) control.dir = options.dir;
+  if (options.placeholder) control.placeholder = options.placeholder;
+  control.required = options.required ?? false;
+  const field = el('label', label);
+  field.append(control);
+  return { field, control };
+}
+
+function select(label, options, selected = '', placeholder = 'انتخاب کنید') {
+  const control = el('select');
+  const blank = el('option', placeholder);
+  blank.value = '';
+  control.append(blank);
+  for (const entry of options) {
+    const option = el('option', entry.title);
+    option.value = entry.value;
+    control.append(option);
+  }
+  control.required = true;
+  control.value = options.some(entry => entry.value === selected) ? selected : '';
+  const field = el('label', label);
+  field.append(control);
+  return { field, control };
+}
+
+function check(label, checked = false) {
+  const control = el('input');
+  control.type = 'checkbox';
+  control.checked = checked;
+  const field = el('label', '', 'check');
+  field.append(control, el('span', label));
+  return { field, control };
+}
+
+function formScreen(title, back, fields, submit, caption = 'ذخیره در صف') {
+  const form = el('form', '', 'panel');
+  const save = el('button', caption, 'primary');
+  form.append(...fields, save);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    save.disabled = true;
+    try { await submit(); }
+    catch (error) { notify(error.message || 'ذخیره انجام نشد.'); }
+    finally { save.disabled = false; }
+  });
+  screen(heading(title, back), form);
+}
+
+function getDrafts() {
+  const raw = JSON.parse(localStorage.getItem(draftsKey) ?? '[]');
+  return Array.isArray(raw) ? raw : [];
+}
+
+function saveDrafts(updated) {
+  localStorage.setItem(draftsKey, JSON.stringify(updated));
+  drafts = updated;
+}
+
+async function refresh(password, imported) {
+  const cached = localStorage.getItem(cacheKey);
+  let latest;
+  if (imported) latest = imported.trim();
+  else {
+    try {
+      const response = await fetch('./snapshot.enc', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+      if (response.ok) latest = (await response.text()).trim();
+    } catch { /* Use the encrypted local snapshot if offline. */ }
+  }
+  for (const candidate of new Set(imported ? [latest] : [latest, cached])) {
+    if (!candidate) continue;
+    try {
+      const snapshot = await decrypt(candidate, password);
+      if (snapshot.v !== 1 || !Array.isArray(snapshot.programs) || !Array.isArray(snapshot.items)) continue;
+      if (candidate === latest) localStorage.setItem(cacheKey, candidate);
+      data = snapshot;
+      return candidate === latest;
+    } catch { /* Try the previous snapshot. */ }
+  }
+  throw new Error(latest || cached ? 'فایل با این کلید باز نشد.' : 'با فرمان /snapshot فایل را از بازو بگیرید و همین‌جا انتخاب کنید.');
+}
+
+function filePicker() {
+  const control = el('input');
+  control.type = 'file';
+  control.accept = '.enc,application/octet-stream';
+  const field = el('label', 'وارد کردن فایل به‌روز');
+  field.append(control);
+  return { field, control };
+}
+
+async function packetFromFile(file) {
+  if (!file) return undefined;
+  if (file.size > 30 * 1024 * 1024) throw new Error('اندازهٔ فایل بیش از حد مجاز است.');
+  return file.text();
+}
+
+function login() {
+  lockButton.hidden = true;
+  data = empty;
+  key = '';
+  drafts = [];
+  const field = input('کلید مینی‌اپ', '', { dir: 'ltr', type: 'password', required: true });
+  field.control.autocomplete = 'current-password';
+  const file = filePicker();
+  formScreen('ورود به بازرسی', null, [field.field, file.field], async () => {
+    const password = field.control.value.trim();
+    const online = await refresh(password, await packetFromFile(file.control.files[0]));
+    drafts = getDrafts();
+    key = password;
+    lockButton.hidden = false;
+    home();
+    if (!online) notify('نسخهٔ ذخیره‌شده روی گوشی باز شد.');
+  }, 'باز کردن');
+}
+
+function programItems(id) {
+  return data.items.filter(item => item.program === id);
+}
+
+function isComplete(items) {
+  return items.length > 0 && items.every(item => item.links.length > 0);
+}
+
+function badge(complete) {
+  return el('span', complete ? '✓ کامل' : '× ناقص', 'badge' + (complete ? '' : ' missing'));
+}
+
+function draftState(draft) {
+  const receipt = data.receipts?.find(entry => entry.id === draft.id);
+  return receipt?.state ?? 'pending';
+}
+
+function pendingButton() {
+  const pending = drafts.filter(draft => draftState(draft) === 'pending').length;
+  return button('صف ارسال ' + fa.format(pending), outbox, 'chip');
+}
+
+function home() {
+  const complete = data.programs.filter(program => isComplete(programItems(program.id))).length;
+  const totals = wrap('summary', ...[
+    ['برنامه‌ها', data.programs.length], ['کامل', complete], ['ناقص', data.programs.length - complete],
+  ].map(([label, count]) => wrap('', el('strong', fa.format(count)), el('span', label))));
+  const find = input('جست‌وجوی برنامه', search, { type: 'search', placeholder: 'نام برنامه یا واحد' });
+  const missing = check('فقط برنامه‌های ناقص', onlyMissing);
+  const list = wrap('stack');
+  const normalize = text => text.replaceAll('ي', 'ی').replaceAll('ك', 'ک').replace(/\s+/g, ' ').trim();
+  function renderRows() {
+    search = find.control.value;
+    onlyMissing = missing.control.checked;
+    const filtered = [...data.programs].sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id)
+      .filter(program => (!onlyMissing || !isComplete(programItems(program.id))) &&
+        normalize([program.title, ...program.units].join(' ')).includes(normalize(search)));
+    list.replaceChildren(...filtered.map(program => {
+      const row = button('', () => programView(program), 'row');
+      row.append(wrap('', el('strong', program.title), el('small', [faDigits(program.date), ...program.units].join(' · '))),
+        badge(isComplete(programItems(program.id))));
+      return row;
+    }));
+    if (!filtered.length) list.append(el('p', 'برنامه‌ای برای نمایش پیدا نشد.', 'empty'));
+  }
+  find.control.addEventListener('input', renderRows);
+  missing.control.addEventListener('change', renderRows);
+  renderRows();
+  const sync = button('تازه‌سازی', syncScreen);
+  screen(heading('پیگیری برنامه‌ها'), totals,
+    wrap('actions', button('ثبت برنامه', () => programForm(), 'primary'), pendingButton(), sync),
+    wrap('stack panel', find.field, missing.field, list));
+}
+
+function syncScreen() {
+  const file = filePicker();
+  formScreen('تازه‌سازی اطلاعات', home, [
+    el('p', 'برای دریافت فایل به‌روز از بازوی بازرسی، فرمان /snapshot را بفرستید.'),
+    file.field,
+  ], async () => {
+    const fresh = await refresh(key, await packetFromFile(file.control.files[0]));
+    home();
+    notify(fresh ? 'اطلاعات تازه شد.' : 'نسخهٔ ذخیره‌شده نمایش داده می‌شود.');
+  }, 'تازه‌سازی');
+}
+
+function categoryTypes(section) {
+  return data.catalog.filter(type => type.kind === section);
+}
+
+function orderedItems(program, section) {
+  const order = categoryTypes(section).map(type => type.title);
+  const rows = programItems(program).filter(item => item.kind === section);
+  return rows.sort((a, b) => {
+    const rank = name => order.includes(name) ? order.indexOf(name) : order.length;
+    return rank(a.category) - rank(b.category) || a.id - b.id;
+  });
+}
+
+function itemTitle(item) {
+  const name = item.category;
+  if (item.kind === 'archive') return [name, item.detail].filter(Boolean).join(' / ');
+  const matches = data.items.filter(row => row.program === item.program && row.kind === item.kind && row.category === name)
+    .sort((a, b) => a.id - b.id);
+  return matches.length > 1 ? name + ' ' + fa.format(matches.findIndex(row => row.id === item.id) + 1) : name;
+}
+
+function programView(program) {
+  const tabs = wrap('tabs', ...Object.keys(labels).map(section => {
+    const control = button(labels[section], () => { kind = section; programView(program); });
+    control.setAttribute('aria-pressed', String(section === kind));
+    return control;
+  }));
+  const items = orderedItems(program.id, kind);
+  const unread = items.filter(item => !item.links.length).length;
+  const list = wrap('stack');
+  for (const item of items) {
+    const row = button('', () => itemView(program, item), 'row');
+    row.append(wrap('', el('strong', itemTitle(item)), el('small', item.owner || 'بدون مسئول')), badge(item.links.length > 0));
+    list.append(row);
+  }
+  if (!items.length) list.append(el('p', 'هنوز موردی برای این بخش ثبت نشده است.', 'empty'));
+  screen(heading(program.title, home),
+    wrap('panel stack', el('p', [faDigits(program.date), ...program.units, program.place].filter(Boolean).join(' · ')),
+      ...(program.notes ? [el('p', program.notes, 'inline')] : []),
+      wrap('actions', button('ویرایش برنامه', () => programForm(program)), button('گزارش متنی', () => report(program)))),
+    tabs, wrap('line', el('h2', fa.format(unread) + ' مورد ناقص'),
+      button(kind === 'archive' ? 'افزودن آرشیو' : 'افزودن خروجی', () => itemForm(program), 'primary')),
+    list, pendingButton());
+}
+
+function validLink(value) {
+  try {
+    const target = new URL(value);
+    return /^https?:\/\//i.test(value) && target.hostname && !target.username && !target.password && !/[\s\\]/u.test(value);
+  } catch { return false; }
+}
+
+function linkNode(url) {
+  if (!validLink(url)) return el('span', url, 'inline');
+  const link = el('a', url, 'inline');
+  link.dir = 'ltr';
+  link.href = url;
+  link.rel = 'noopener noreferrer';
+  link.target = '_blank';
+  return link;
+}
+
+function itemView(program, item) {
+  const link = input('لینک پیام یا فایل', '', { type: 'url', dir: 'ltr', required: true, max: 1800 });
+  const form = el('form', '', 'panel');
+  const save = el('button', 'ذخیره در صف', 'primary');
+  form.append(link.field, save);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const value = link.control.value.trim();
+    if (!validLink(value)) return notify('لینک مستقیم با http یا https وارد کنید.');
+    if (item.links.includes(value)) return notify('این لینک قبلاً ثبت شده است.');
+    save.disabled = true;
+    try { await queue('addLink', itemTitle(item), { item: item.id, revision: item.revision, link: value }); }
+    catch (error) { notify(error.message); }
+    finally { save.disabled = false; }
+  });
+  screen(heading(itemTitle(item), () => programView(program)),
+    wrap('panel stack', wrap('line', el('p', item.owner ? 'مسئول · ' + item.owner : 'بدون مسئول'), badge(item.links.length > 0)),
+      ...(item.notes ? [el('p', item.notes, 'inline')] : []),
+      button(kind === 'archive' ? 'ویرایش نوع آرشیو' : 'ویرایش نوع خروجی', () => itemForm(program, item))),
+    form,
+    wrap('panel stack', el('h2', 'لینک‌های ثبت‌شده'),
+      ...(item.links.length ? item.links.map(linkNode) : [el('p', 'هنوز لینکی ثبت نشده است.')])));
+}
+
+function today() {
+  const parts = new Intl.DateTimeFormat('en-u-ca-persian-nu-latn', {
+    timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts();
+  return ['year', 'month', 'day'].map(type => parts.find(part => part.type === type).value).join('/');
+}
+
+function programForm(program) {
+  const title = input('نام برنامه', program?.title, { required: true, max: 150 });
+  const date = input('تاریخ شمسی', program?.date ?? today(), { dir: 'ltr', required: true, max: 10 });
+  const place = input('محل برگزاری', program?.place, { max: 120 });
+  const notes = input('توضیحات، مثلاً نام مداح یا سخنران', program?.notes, { multiline: true, max: 600 });
+  const units = el('fieldset');
+  units.append(el('legend', 'واحدها'));
+  const unitChoices = data.units.map(name => [name, check(name, program?.units.includes(name))]);
+  units.append(...unitChoices.map(([, control]) => control.field));
+  formScreen(program ? 'ویرایش برنامه' : 'ثبت برنامه', program ? () => programView(program) : home,
+    [title.field, date.field, units, place.field, notes.field], async () => {
+      const value = date.control.value.trim();
+      if (!/^[0-9۰-۹٠-٩]{4}\/[0-9۰-۹٠-٩]{1,2}\/[0-9۰-۹٠-٩]{1,2}$/.test(value)) throw new Error('تاریخ شمسی را به شکل ۱۴۰۵/۱۰/۰۹ وارد کنید.');
+      const body = {
+        title: title.control.value.trim(), date: value,
+        units: unitChoices.filter(([, field]) => field.control.checked).map(([name]) => name),
+        place: place.control.value, notes: notes.control.value,
+      };
+      if (!body.title) throw new Error('نام برنامه را وارد کنید.');
+      if (program) Object.assign(body, { program: program.id, revision: program.revision });
+      await queue(program ? 'editProgram' : 'createProgram', body.title, body);
+    });
+}
+
+function itemForm(program, item) {
+  const section = item?.kind ?? kind;
+  const typeLabel = section === 'archive' ? 'نوع آرشیو' : 'نوع خروجی';
+  const type = select(typeLabel, categoryTypes(section).map(row => ({ title: row.title, value: row.title })), item?.category);
+  if (section === 'outputs') {
+    for (const [group, label] of Object.entries(groups)) {
+      const optgroup = el('optgroup');
+      optgroup.label = label;
+      for (const entry of categoryTypes(section).filter(row => row.group === Number(group))) {
+        const option = [...type.control.options].find(node => node.value === entry.title);
+        if (option) optgroup.append(option);
+      }
+      if (optgroup.children.length) type.control.append(optgroup);
+    }
+    type.control.value = item?.category ?? '';
+  }
+  const detail = input('توضیح تجهیز', item?.detail, { max: 120 });
+  const owner = select('مسئول', data.owners.map(name => ({ title: name, value: name })));
+  const notes = input('توضیحات داخلی (اختیاری)', item?.notes, { max: 600, multiline: true });
+  const another = check('ثبت خروجی دیگری از همین نوع');
+  const fields = [type.field, ...(!item ? [owner.field] : []), ...(section === 'archive' ? [detail.field] : []), notes.field,
+    ...(section === 'outputs' ? [another.field] : [])];
+  const back = item ? () => itemView(program, item) : () => programView(program);
+  formScreen(item ? 'ویرایش ' + typeLabel : 'افزودن ' + labels[section], back, fields, async () => {
+    const category = type.control.value;
+    const body = {
+      kind: section, category, detail: section === 'archive' ? detail.control.value : '',
+      notes: notes.control.value, allowAnother: another.control.checked,
+      revision: item?.revision ?? program.revision,
+    };
+    if (item) body.item = item.id;
+    else Object.assign(body, { program: program.id, owner: owner.control.value });
+    await queue(item ? 'editItem' : 'addItem', category + ' · ' + program.title, body);
+  });
+}
+
+function report(program) {
+  const title = kind === 'archive' ? 'گزارش بازرسی آرشیو' : 'گزارش بازرسی خروجی برنامه‌ها';
+  const time = new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
+  const lines = [title, 'تاریخ و ساعت گزارش ' + faDigits(today()) + '  ' + time,
+    'عنوان برنامه: ' + program.title, 'تاریخ برنامه: ' + faDigits(program.date)];
+  if (program.units.length) lines.push('واحد: ' + program.units.map(unit => '#' + unit.trim().replace(/\s+/g, '_')).join(' '));
+  if (program.place) lines.push('محل: ' + program.place);
+  if (program.notes) lines.push('توضیحات: ' + program.notes);
+  let previous = '';
+  const items = orderedItems(program.id, kind);
+  for (const item of items) {
+    const group = kind === 'archive' ? ({ 'عکس': 'عکس‌ها', 'فیلم': 'فیلم‌ها', 'صوت': 'صوت‌ها' }[item.category] ?? item.category)
+      : groups[data.catalog.find(type => type.kind === kind && type.title === item.category)?.group] ?? '';
+    if (group && group !== previous) lines.push('', group);
+    previous = group;
+    lines.push((item.links.length ? '✅ ' : '❌ ') + itemTitle(item), ...item.links);
+  }
+  if (!items.length) lines.push('', 'موردی ثبت نشده است.');
+  const preview = el('pre', lines.join('\n'), 'report panel');
+  screen(heading(title, () => programView(program)), preview, button('کپی گزارش', () => copy(preview.textContent, 'گزارش کپی شد.'), 'primary'));
+}
+
+async function queue(op, title, body) {
+  const id = crypto.randomUUID();
+  const packet = await encrypt({ v: 1, id, op, body }, key);
+  if (packet.length > 4096) throw new Error('حجم درخواست زیاد است. توضیحات یا لینک را کوتاه‌تر کنید.');
+  // Store context and its label inside the same encrypted draft.
+  const label = await encrypt({ title: title.trim() }, key);
+  saveDrafts([...getDrafts(), { id, packet, label }]);
+  outbox();
+  notify('درخواست روی گوشی ذخیره شد.');
+}
+
+async function copy(text, message) {
+  try {
+    await navigator.clipboard.writeText(text);
+    notify(message);
+  } catch {
+    const field = input('متن را انتخاب و کپی کنید', text, { multiline: true, dir: 'auto' });
+    field.control.readOnly = true;
+    const box = wrap('panel', field.field);
+    app.firstElementChild.append(box);
+    field.control.focus();
+    field.control.select();
+  }
+}
+
+function outbox() {
+  const states = { applied: 'ثبت‌شده در اکسل', conflict: 'اطلاعات تغییر کرده؛ ثبت دوباره لازم است', rejected: 'اکسل درخواست را نپذیرفت', pending: 'در انتظار ثبت' };
+  const cards = [...drafts].reverse().map(draft => {
+    const title = el('h2', 'درخواست ' + draft.id.slice(0, 8));
+    decrypt(draft.label, key).then(value => { title.textContent = value.title; }).catch(() => {});
+    const status = draftState(draft);
+    const actions = wrap('actions');
+    if (status === 'pending') {
+      if (bale?.sendData && (!bale.isVersionAtLeast || bale.isVersionAtLeast('1.2'))) {
+        actions.append(button('ارسال در بله', () => {
+          if (!navigator.onLine) return notify('اتصال برقرار نیست. درخواست در صف گوشی می‌ماند.');
+          try { bale.sendData(draft.packet); }
+          catch { notify('ارسال مستقیم فعال نیست. بسته را کپی و در گفت‌وگوی ربات ارسال کنید.'); }
+        }, 'primary'));
+      }
+      actions.append(button('کپی بسته برای بله', () => copy(draft.packet, 'بسته کپی شد. آن را در گفت‌وگوی ربات بفرستید.')));
+    }
+    actions.append(button('برداشتن از صف گوشی', () => {
+      if (status === 'pending' && !window.confirm('این درخواست از صف همین گوشی برداشته شود؟')) return;
+      saveDrafts(getDrafts().filter(entry => entry.id !== draft.id));
+      outbox();
+    }));
+    return wrap('panel stack', title, el('p', states[status]), actions);
+  });
+  screen(heading('صف ارسال', home), ...(cards.length ? cards : [el('p', 'صف ارسال خالی است.', 'empty')]));
+}
+
+lockButton.addEventListener('click', login);
+login();

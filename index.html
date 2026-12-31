@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#12574e">
+  <title>بازرسی برنامه‌ها</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="https://tapi.bale.ai/miniapp.js" defer></script>
+  <script src="./app.mjs" type="module"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><span aria-hidden="true">✓</span> بازرسی برنامه‌ها</div>
+    <button type="button" class="quiet" id="lock" hidden>قفل</button>
+  </header>
+  <main id="app">
+    <section class="login panel">
+      <h1>ورود به بازرسی</h1>
+      <form id="unlock">
+        <label>کلید مینی‌اپ <input name="key" type="password" dir="ltr" required autocomplete="current-password"></label>
+        <button class="primary">باز کردن</button>
+      </form>
+    </section>
+  </main>
+  <footer id="notice" role="status" aria-live="polite" hidden></footer>
+</body>
+</html>
