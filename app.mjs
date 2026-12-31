@@ -249,7 +249,7 @@ function categoryTypes(section) {
 }
 
 function orderedItems(program, section) {
-  const order = categoryTypes(section).map(type => type.title);
+  const order = categoryTypes(section).map(type => type.id);
   const rows = programItems(program).filter(item => item.kind === section);
   return rows.sort((a, b) => {
     const rank = name => order.includes(name) ? order.indexOf(name) : order.length;
@@ -258,9 +258,9 @@ function orderedItems(program, section) {
 }
 
 function itemTitle(item) {
-  const name = item.category;
+  const name = categoryTypes(item.kind).find(type => type.id === item.category)?.title ?? item.category;
   if (item.kind === 'archive') return [name, item.detail].filter(Boolean).join(' / ');
-  const matches = data.items.filter(row => row.program === item.program && row.kind === item.kind && row.category === name)
+  const matches = data.items.filter(row => row.program === item.program && row.kind === item.kind && row.category === item.category)
     .sort((a, b) => a.id - b.id);
   return matches.length > 1 ? name + ' ' + fa.format(matches.findIndex(row => row.id === item.id) + 1) : name;
 }
@@ -324,10 +324,17 @@ function itemView(program, item) {
   screen(heading(itemTitle(item), () => programView(program)),
     wrap('panel stack', wrap('line', el('p', item.owner ? 'مسئول · ' + item.owner : 'بدون مسئول'), badge(item.links.length > 0)),
       ...(item.notes ? [el('p', item.notes, 'inline')] : []),
-      button(kind === 'archive' ? 'ویرایش نوع آرشیو' : 'ویرایش نوع خروجی', () => itemForm(program, item))),
+      wrap('actions', button('تغییر مسئول', () => ownerForm(program, item)),
+        button(kind === 'archive' ? 'ویرایش نوع آرشیو' : 'ویرایش نوع خروجی', () => itemForm(program, item)))),
     form,
     wrap('panel stack', el('h2', 'لینک‌های ثبت‌شده'),
       ...(item.links.length ? item.links.map(linkNode) : [el('p', 'هنوز لینکی ثبت نشده است.')])));
+}
+
+function ownerForm(program, item) {
+  const owner = select('مسئول', data.owners.map(name => ({ title: name, value: name })), item.owner);
+  formScreen('تغییر مسئول', () => itemView(program, item), [owner.field], () =>
+    queue('assignOwner', itemTitle(item), { item: item.id, revision: item.revision, owner: owner.control.value }));
 }
 
 function today() {
@@ -364,13 +371,13 @@ function programForm(program) {
 function itemForm(program, item) {
   const section = item?.kind ?? kind;
   const typeLabel = section === 'archive' ? 'نوع آرشیو' : 'نوع خروجی';
-  const type = select(typeLabel, categoryTypes(section).map(row => ({ title: row.title, value: row.title })), item?.category);
+  const type = select(typeLabel, categoryTypes(section).map(row => ({ title: row.title, value: row.id })), item?.category);
   if (section === 'outputs') {
     for (const [group, label] of Object.entries(groups)) {
       const optgroup = el('optgroup');
       optgroup.label = label;
       for (const entry of categoryTypes(section).filter(row => row.group === Number(group))) {
-        const option = [...type.control.options].find(node => node.value === entry.title);
+        const option = [...type.control.options].find(node => node.value === entry.id);
         if (option) optgroup.append(option);
       }
       if (optgroup.children.length) type.control.append(optgroup);
@@ -393,7 +400,7 @@ function itemForm(program, item) {
     };
     if (item) body.item = item.id;
     else Object.assign(body, { program: program.id, owner: owner.control.value });
-    await queue(item ? 'editItem' : 'addItem', category + ' · ' + program.title, body);
+    await queue(item ? 'editItem' : 'addItem', type.control.selectedOptions[0].textContent + ' · ' + program.title, body);
   });
 }
 
@@ -408,8 +415,9 @@ function report(program) {
   let previous = '';
   const items = orderedItems(program.id, kind);
   for (const item of items) {
-    const group = kind === 'archive' ? ({ 'عکس': 'عکس‌ها', 'فیلم': 'فیلم‌ها', 'صوت': 'صوت‌ها' }[item.category] ?? item.category)
-      : groups[data.catalog.find(type => type.kind === kind && type.title === item.category)?.group] ?? '';
+    const type = categoryTypes(kind).find(entry => entry.id === item.category);
+    const group = kind === 'archive' ? ({ 'عکس': 'عکس‌ها', 'فیلم': 'فیلم‌ها', 'صوت': 'صوت‌ها' }[type?.title] ?? type?.title)
+      : groups[type?.group] ?? '';
     if (group && group !== previous) lines.push('', group);
     previous = group;
     lines.push((item.links.length ? '✅ ' : '❌ ') + itemTitle(item), ...item.links);
