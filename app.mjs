@@ -123,25 +123,18 @@ function saveDrafts(updated) {
 
 async function refresh(password, imported) {
   const cached = localStorage.getItem(cacheKey);
-  let latest;
-  if (imported) latest = imported.trim();
-  else {
-    try {
-      const response = await fetch('./snapshot.enc', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
-      if (response.ok) latest = (await response.text()).trim();
-    } catch { /* Use the encrypted local snapshot if offline. */ }
+  const candidate = imported ? imported.trim() : cached;
+  if (!candidate) throw new Error('با فرمان /snapshot فایل را از بازو بگیرید و همین‌جا انتخاب کنید.');
+  let snapshot;
+  try {
+    snapshot = await decrypt(candidate, password);
+  } catch {
+    throw new Error('فایل با این کلید باز نشد.');
   }
-  for (const candidate of new Set(imported ? [latest] : [latest, cached])) {
-    if (!candidate) continue;
-    try {
-      const snapshot = await decrypt(candidate, password);
-      if (snapshot.v !== 1 || !Array.isArray(snapshot.programs) || !Array.isArray(snapshot.items)) continue;
-      if (candidate === latest) localStorage.setItem(cacheKey, candidate);
-      data = snapshot;
-      return candidate === latest;
-    } catch { /* Try the previous snapshot. */ }
-  }
-  throw new Error(latest || cached ? 'فایل با این کلید باز نشد.' : 'با فرمان /snapshot فایل را از بازو بگیرید و همین‌جا انتخاب کنید.');
+  if (snapshot.v !== 1 || !Array.isArray(snapshot.programs) || !Array.isArray(snapshot.items)) throw new Error('فایل بازرسی معتبر نیست.');
+  if (imported) localStorage.setItem(cacheKey, candidate);
+  data = snapshot;
+  return Boolean(imported);
 }
 
 function filePicker() {
@@ -167,7 +160,8 @@ function login() {
   const field = input('کلید مینی‌اپ', '', { dir: 'ltr', type: 'password', required: true });
   field.control.autocomplete = 'current-password';
   const file = filePicker();
-  formScreen('ورود به بازرسی', null, [field.field, file.field], async () => {
+  formScreen('ورود به بازرسی', null, [field.field, file.field,
+    el('p', 'برای ورود اول، فایل را با فرمان /snapshot از بازوی بازرسی بگیرید.')], async () => {
     const password = field.control.value.trim();
     const online = await refresh(password, await packetFromFile(file.control.files[0]));
     drafts = getDrafts();
@@ -245,7 +239,10 @@ function syncScreen() {
 }
 
 function categoryTypes(section) {
-  return data.catalog.filter(type => type.kind === section);
+  const types = data.catalog.filter(type => type.kind === section);
+  if (section === 'outputs') return types.sort((a, b) => (a.group || 3) - (b.group || 3));
+  const order = new Map([['عکس', 1], ['فیلم', 2], ['صوت', 3]]);
+  return types.sort((a, b) => (order.get(a.title) ?? 4) - (order.get(b.title) ?? 4));
 }
 
 function orderedItems(program, section) {
