@@ -5,6 +5,7 @@
 !codec.mjs
 !github.mjs
 !device.mjs
+!mobile-model.mjs
 !jsqr.js
 !jsqr.LICENSE
 !styles.css

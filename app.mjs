@@ -1,6 +1,7 @@
 import { decrypt, encrypt } from './codec.mjs';
-import { changeTitle, github, statePath } from './github.mjs';
+import { changeTitle, fontPath, github, maxPacket, statePath } from './github.mjs';
 import { forgetDevice, readDevice, readImage, rememberDevice } from './device.mjs';
+import { project, rowOrder, targetFields } from './mobile-model.mjs';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
@@ -8,12 +9,16 @@ const lockButton = document.querySelector('#lock');
 const syncStatus = document.querySelector('#sync-status');
 const cacheKey = 'inspection.snapshot.v1';
 const draftsKey = 'inspection.drafts.v1';
+const fontKey = 'inspection.font.v1';
 const fa = new Intl.NumberFormat('fa-IR');
 const faDigits = value => String(value).replace(/\d/g, digit => '۰۱۲۳۴۵۶۷۸۹'[Number(digit)]);
 const labels = { archive: 'آرشیو', outputs: 'خروجی برنامه' };
 const groups = { 1: 'خروجی‌های رسانه‌ای', 2: 'خروجی‌های مالی', 3: 'سایر خروجی‌ها' };
 const empty = { programs: [], items: [], catalog: [], units: [], owners: [], receipts: [] };
 let data = empty;
+let confirmed = empty;
+let resolveId = id => id;
+const changes = new Map();
 let access;
 let drafts = [];
 let kind = 'outputs';
@@ -105,15 +110,21 @@ function check(label, checked = false) {
 function formScreen(title, back, fields, submit, caption = 'ذخیره در صف') {
   const form = el('form', '', 'panel');
   const save = el('button', caption, 'primary');
+  const titleBar = heading(title, back);
+  const backButton = titleBar.querySelector('button');
   form.append(...fields, save);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     save.disabled = true;
+    if (backButton) backButton.disabled = true;
     try { await submit(); }
     catch (error) { notify(error.message || 'ذخیره انجام نشد.'); }
-    finally { save.disabled = false; }
+    finally {
+      save.disabled = false;
+      if (backButton) backButton.disabled = false;
+    }
   });
-  screen(heading(title, back), form);
+  screen(titleBar, form);
 }
 
 function getDrafts() {
@@ -124,14 +135,43 @@ function getDrafts() {
 function saveDrafts(updated) {
   localStorage.setItem(draftsKey, JSON.stringify(updated));
   drafts = updated;
+  if (confirmed !== empty) ({ data, resolve: resolveId } = project(confirmed, drafts, changes));
 }
 
 async function acceptState(packet, session) {
   const snapshot = await decrypt(packet, session.key);
   if (snapshot.v !== 1 || !Array.isArray(snapshot.programs) || !Array.isArray(snapshot.items)) throw new Error('فایل بازرسی معتبر نیست.');
   if (session !== access) return false;
-  data = snapshot;
+  confirmed = snapshot;
+  const receipts = new Map((snapshot.receipts ?? []).map(receipt => [receipt.id, receipt]));
+  saveDrafts(drafts.map(draft => {
+    const receipt = receipts.get(draft.id);
+    return receipt ? { ...draft, state: receipt.state, recordId: receipt.recordId } : draft;
+  }));
   return true;
+}
+
+async function loadFont(session) {
+  async function apply(packet) {
+    const { faces } = await decrypt(packet, session.key);
+    if (!Array.isArray(faces) || faces.length !== 2) throw new Error('Invalid font package');
+    const fonts = await Promise.all(faces.map((face, index) => new FontFace('B Nazanin',
+      Uint8Array.from(atob(face), byte => byte.charCodeAt(0)), { weight: index ? '700' : '400' }).load()));
+    if (session !== access) return;
+    for (const font of fonts) document.fonts.add(font);
+    document.documentElement.classList.add('nazanin');
+  }
+  try {
+    const cached = localStorage.getItem(fontKey);
+    if (cached) { await apply(cached); return; }
+  } catch { /* Try the private repository for a valid font package. */ }
+  try {
+    const response = await github(session.token, fontPath, { accept: 'application/vnd.github.raw+json' });
+    if (!response.ok) return;
+    const packet = (await response.text()).trim();
+    await apply(packet);
+    if (session === access) localStorage.setItem(fontKey, packet);
+  } catch { /* The system font remains available when the package cannot be loaded. */ }
 }
 
 function login() {
@@ -172,10 +212,10 @@ async function sendDrafts(session) {
   for (const draft of getDrafts()) {
     if (draft.sent || draftState(draft) !== 'pending') continue;
     let change;
-    try { change = await decrypt(draft.packet, session.key); } catch { continue; }
+    try { change = changes.get(draft.id) ?? await decrypt(draft.packet, session.key); } catch { continue; }
     if (change.id !== draft.id || session !== access || (change.who && change.who !== session.who)) continue;
     const packet = change.who ? draft.packet : await encrypt({ ...change, who: session.who }, session.key);
-    if (packet.length > 4096) continue;
+    if (packet.length > maxPacket) continue;
     const response = await github(session.token, '/issues', {
       method: 'POST', body: { title: changeTitle + draft.id, body: packet },
     });
@@ -213,7 +253,7 @@ async function synchronize() {
       syncStatus.textContent = denied ? 'اتصال نیازمند بررسی است' : 'همگام‌سازی در انتظار اتصال';
       if (app.querySelector('.loading')) {
         screen(wrap('panel stack loading', el('h1', 'اطلاعات بازرسی در دسترس نیست'),
-          el('p', denied ? 'دکمهٔ جدید بازو را با فرمان /start بگیرید.' : 'بعد از وصل شدن اینترنت دوباره تلاش کنید.'),
+          el('p', denied ? 'برای تعویض مجوز، خروج را بزنید و کد تازهٔ اتصال را اسکن کنید.' : 'بعد از وصل شدن اینترنت دوباره تلاش کنید.'),
           button('تلاش دوباره', synchronize), botLink()));
       }
     }
@@ -227,6 +267,13 @@ async function openApp() {
   lockButton.hidden = false;
   syncStatus.textContent = 'در حال اتصال';
   drafts = getDrafts();
+  const session = access;
+  await Promise.all(drafts.filter(draft => !draft.state || draft.state === 'pending').map(async draft => {
+    try { changes.set(draft.id, await decrypt(draft.packet, session.key)); }
+    catch { /* A draft from a different pairing stays encrypted. */ }
+  }));
+  if (session !== access) return;
+  void loadFont(session);
   const previous = localStorage.getItem(cacheKey);
   if (previous) {
     try { await acceptState(previous, access); } catch { /* A new launch may use a new key. */ }
@@ -249,8 +296,7 @@ function badge(complete) {
 }
 
 function draftState(draft) {
-  const receipt = data.receipts?.find(entry => entry.id === draft.id);
-  return receipt?.state ?? 'pending';
+  return draft.state ?? 'pending';
 }
 
 function pendingButton() {
@@ -270,12 +316,13 @@ function home() {
   function renderRows() {
     search = find.control.value;
     onlyMissing = missing.control.checked;
-    const filtered = [...data.programs].sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id)
+    const filtered = [...data.programs].sort((a, b) => b.date.localeCompare(a.date) || rowOrder(b) - rowOrder(a))
       .filter(program => (!onlyMissing || !isComplete(programItems(program.id))) &&
         normalize([program.title, ...program.units].join(' ')).includes(normalize(search)));
     list.replaceChildren(...filtered.map(program => {
       const row = button('', () => programView(program), 'row');
-      row.append(wrap('', el('strong', program.title), el('small', [faDigits(program.date), ...program.units].join(' · '))),
+      row.append(wrap('', el('strong', program.title), el('small', [faDigits(program.date), ...program.units].join(' · ')),
+        ...(program.after ? [el('small', 'تغییر در صف ثبت')] : [])),
         badge(isComplete(programItems(program.id))));
       return row;
     }));
@@ -306,7 +353,7 @@ function orderedItems(program, section) {
   const rows = programItems(program).filter(item => item.kind === section);
   return rows.sort((a, b) => {
     const rank = name => order.includes(name) ? order.indexOf(name) : order.length;
-    return rank(a.category) - rank(b.category) || a.id - b.id;
+    return rank(a.category) - rank(b.category) || rowOrder(a) - rowOrder(b);
   });
 }
 
@@ -314,11 +361,13 @@ function itemTitle(item) {
   const name = categoryTypes(item.kind).find(type => type.id === item.category)?.title ?? item.category;
   if (item.kind === 'archive') return [name, item.detail].filter(Boolean).join(' / ');
   const matches = data.items.filter(row => row.program === item.program && row.kind === item.kind && row.category === item.category)
-    .sort((a, b) => a.id - b.id);
+    .sort((a, b) => rowOrder(a) - rowOrder(b));
   return matches.length > 1 ? name + ' ' + fa.format(matches.findIndex(row => row.id === item.id) + 1) : name;
 }
 
 function programView(program) {
+  program = data.programs.find(row => row.id === resolveId(program.id));
+  if (!program) return home();
   const tabs = wrap('tabs', ...Object.keys(labels).map(section => {
     const control = button(labels[section], () => { kind = section; programView(program); });
     control.setAttribute('aria-pressed', String(section === kind));
@@ -329,7 +378,8 @@ function programView(program) {
   const list = wrap('stack');
   for (const item of items) {
     const row = button('', () => itemView(program, item), 'row');
-    row.append(wrap('', el('strong', itemTitle(item)), el('small', item.owner || 'بدون مسئول')), badge(item.links.length > 0));
+    row.append(wrap('', el('strong', itemTitle(item)), el('small', item.owner || 'بدون مسئول'),
+      ...(item.after ? [el('small', 'تغییر در صف ثبت')] : [])), badge(item.links.length > 0));
     list.append(row);
   }
   if (!items.length) list.append(el('p', 'هنوز موردی برای این بخش ثبت نشده است.', 'empty'));
@@ -340,6 +390,7 @@ function programView(program) {
     tabs, wrap('line', el('h2', fa.format(unread) + ' مورد ناقص'),
       button(kind === 'archive' ? 'افزودن آرشیو' : 'افزودن خروجی', () => itemForm(program), 'primary')),
     list, pendingButton());
+  renderLatest = () => programView(program);
 }
 
 function validLink(value) {
@@ -360,34 +411,46 @@ function linkNode(url) {
 }
 
 function itemView(program, item) {
-  const link = input('لینک پیام یا فایل', '', { type: 'url', dir: 'ltr', required: true, max: 1800 });
-  const form = el('form', '', 'panel');
-  const save = el('button', 'ذخیره در صف', 'primary');
-  form.append(link.field, save);
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const value = link.control.value.trim();
-    if (!validLink(value)) return notify('لینک مستقیم با http یا https وارد کنید.');
-    if (item.links.includes(value)) return notify('این لینک قبلاً ثبت شده است.');
-    save.disabled = true;
-    try { await queue('addLink', itemTitle(item), { item: item.id, revision: item.revision, link: value }); }
-    catch (error) { notify(error.message); }
-    finally { save.disabled = false; }
-  });
+  const itemId = resolveId(item.id);
+  item = data.items.find(row => row.id === itemId);
+  if (!item) return programView(program);
+  const kindLabel = item.kind === 'archive' ? 'نوع آرشیو و توضیح تجهیز' : 'نوع خروجی و توضیحات';
   screen(heading(itemTitle(item), () => programView(program)),
     wrap('panel stack', wrap('line', el('p', item.owner ? 'مسئول · ' + item.owner : 'بدون مسئول'), badge(item.links.length > 0)),
       ...(item.notes ? [el('p', item.notes, 'inline')] : []),
       wrap('actions', button('تغییر مسئول', () => ownerForm(program, item)),
-        button(kind === 'archive' ? 'ویرایش نوع آرشیو' : 'ویرایش نوع خروجی', () => itemForm(program, item)))),
-    form,
-    wrap('panel stack', el('h2', 'لینک‌های ثبت‌شده'),
-      ...(item.links.length ? item.links.map(linkNode) : [el('p', 'هنوز لینکی ثبت نشده است.')])));
+        button('ویرایش ' + kindLabel, () => itemForm(program, item)))),
+    wrap('panel stack', wrap('line', el('h2', 'لینک‌های پیام یا فایل'),
+      button('افزودن لینک', () => linkForm(program, item), 'primary')),
+      ...(item.links.length ? item.links.map((url, index) => wrap('link-row',
+        linkNode(url), button('ویرایش لینک ' + fa.format(index + 1), () => linkForm(program, item, url))))
+        : [el('p', 'هنوز لینکی ثبت نشده است.')])),
+    pendingButton());
+  renderLatest = () => itemView(program, item);
+}
+
+function linkForm(program, item, previousLink) {
+  const link = input('لینک پیام یا فایل', previousLink, { type: 'url', dir: 'ltr', required: true, max: 1800 });
+  const editing = previousLink !== undefined;
+  formScreen(editing ? 'ویرایش لینک' : 'افزودن لینک', () => itemView(program, item), [link.field], async () => {
+    const value = link.control.value.trim();
+    if (editing && value === previousLink) return itemView(program, item);
+    if (!validLink(value)) throw new Error('لینک مستقیم با http یا https وارد کنید.');
+    if (item.links.includes(value)) throw new Error('این لینک قبلاً ثبت شده است.');
+    await queue(editing ? 'replaceLink' : 'addLink', itemTitle(item), {
+      ...targetFields('item', item), link: value, ...(editing ? { previousLink } : {}),
+    });
+    itemView(program, item);
+  });
 }
 
 function ownerForm(program, item) {
   const owner = select('مسئول', data.owners.map(name => ({ title: name, value: name })), item.owner);
-  formScreen('تغییر مسئول', () => itemView(program, item), [owner.field], () =>
-    queue('assignOwner', itemTitle(item), { item: item.id, revision: item.revision, owner: owner.control.value }));
+  formScreen('تغییر مسئول', () => itemView(program, item), [owner.field], async () => {
+    if (owner.control.value === item.owner) return itemView(program, item);
+    await queue('assignOwner', itemTitle(item), { ...targetFields('item', item), owner: owner.control.value });
+    itemView(program, item);
+  });
 }
 
 function today() {
@@ -416,8 +479,9 @@ function programForm(program) {
         place: place.control.value, notes: notes.control.value,
       };
       if (!body.title) throw new Error('نام برنامه را وارد کنید.');
-      if (program) Object.assign(body, { program: program.id, revision: program.revision });
-      await queue(program ? 'editProgram' : 'createProgram', body.title, body);
+      if (program) Object.assign(body, targetFields('program', program));
+      const id = await queue(program ? 'editProgram' : 'createProgram', body.title, body);
+      programView(program ?? { id });
     });
 }
 
@@ -449,16 +513,23 @@ function itemForm(program, item) {
     const body = {
       kind: section, category, detail: section === 'archive' ? detail.control.value : '',
       notes: notes.control.value, allowAnother: another.control.checked,
-      revision: item?.revision ?? program.revision,
     };
-    if (item) body.item = item.id;
-    else Object.assign(body, { program: program.id, owner: owner.control.value });
-    await queue(item ? 'editItem' : 'addItem', type.control.selectedOptions[0].textContent + ' · ' + program.title, body);
+    if (item) Object.assign(body, targetFields('item', item));
+    else Object.assign(body, targetFields('program', program), { owner: owner.control.value });
+    const id = await queue(item ? 'editItem' : 'addItem', type.control.selectedOptions[0].textContent + ' · ' + program.title, body);
+    itemView(program, item ?? { id });
   });
 }
 
-function report(program) {
-  const title = kind === 'archive' ? 'گزارش بازرسی آرشیو' : 'گزارش بازرسی خروجی برنامه‌ها';
+function report(program, section = kind) {
+  program = data.programs.find(row => row.id === resolveId(program.id));
+  if (!program) return home();
+  const title = section === 'archive' ? 'گزارش بازرسی آرشیو' : 'گزارش بازرسی خروجی برنامه‌ها';
+  const tabs = wrap('tabs', ...Object.keys(labels).map(option => {
+    const control = button(labels[option], () => report(program, option));
+    control.setAttribute('aria-pressed', String(option === section));
+    return control;
+  }));
   const time = new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
   const lines = [title, 'تاریخ و ساعت گزارش ' + faDigits(today()) + '  ' + time,
     'عنوان برنامه: ' + program.title, 'تاریخ برنامه: ' + faDigits(program.date)];
@@ -466,10 +537,10 @@ function report(program) {
   if (program.place) lines.push('محل: ' + program.place);
   if (program.notes) lines.push('توضیحات: ' + program.notes);
   let previous = '';
-  const items = orderedItems(program.id, kind);
+  const items = orderedItems(program.id, section);
   for (const item of items) {
-    const type = categoryTypes(kind).find(entry => entry.id === item.category);
-    const group = kind === 'archive' ? ({ 'عکس': 'عکس‌ها', 'فیلم': 'فیلم‌ها', 'صوت': 'صوت‌ها' }[type?.title] ?? type?.title)
+    const type = categoryTypes(section).find(entry => entry.id === item.category);
+    const group = section === 'archive' ? ({ 'عکس': 'عکس‌ها', 'فیلم': 'فیلم‌ها', 'صوت': 'صوت‌ها' }[type?.title] ?? type?.title)
       : groups[type?.group] ?? '';
     if (group && group !== previous) lines.push('', group);
     previous = group;
@@ -477,18 +548,24 @@ function report(program) {
   }
   if (!items.length) lines.push('', 'موردی ثبت نشده است.');
   const preview = el('pre', lines.join('\n'), 'report panel');
-  screen(heading(title, () => programView(program)), preview, button('کپی گزارش', () => copy(preview.textContent, 'گزارش کپی شد.'), 'primary'));
+  screen(heading('گزارش متنی', () => programView(program)), tabs, preview,
+    button('کپی گزارش', () => copy(preview.textContent, 'گزارش کپی شد.'), 'primary'));
+  renderLatest = () => report(program, section);
 }
 
 async function queue(op, title, body) {
+  const session = access;
   const id = crypto.randomUUID();
-  const packet = await encrypt({ v: 1, id, op, body, who: access.who }, access.key);
-  if (packet.length > 4096) throw new Error('حجم درخواست زیاد است. توضیحات یا لینک را کوتاه‌تر کنید.');
-  const label = await encrypt({ title: title.trim() }, access.key);
+  const change = { v: 1, id, op, body, who: session.who };
+  const packet = await encrypt(change, session.key);
+  if (packet.length > maxPacket) throw new Error('حجم درخواست زیاد است. توضیحات یا لینک را کوتاه‌تر کنید.');
+  const label = await encrypt({ title: title.trim() }, session.key);
+  if (session !== access) throw new Error('دوباره وارد مینی‌اپ شوید.');
+  changes.set(id, change);
   saveDrafts([...getDrafts(), { id, packet, label }]);
-  outbox();
-  notify('درخواست ذخیره شد و خودکار ارسال می‌شود.');
+  notify('ذخیره شد. ثبت در اکسل خودکار انجام می‌شود.');
   void synchronize();
+  return id;
 }
 
 async function copy(text, message) {
@@ -512,11 +589,16 @@ function outbox() {
     decrypt(draft.label, access.key).then(value => { title.textContent = value.title; }).catch(() => {});
     const status = draftState(draft);
     const actions = wrap('actions');
-    actions.append(button('برداشتن از صف گوشی', () => {
-      if (status === 'pending' && !window.confirm('این درخواست از صف همین گوشی برداشته شود؟')) return;
-      saveDrafts(getDrafts().filter(entry => entry.id !== draft.id));
-      outbox();
-    }));
+    const required = drafts.some(entry => draftState(entry) === 'pending' && entry.id !== draft.id &&
+      ['program', 'item', 'after'].some(field => changes.get(entry.id)?.body[field] === draft.id));
+    if (!required && (status !== 'pending' || !draft.sent)) {
+      actions.append(button('برداشتن از صف گوشی', () => {
+        if (status === 'pending' && !window.confirm('این درخواست از صف همین گوشی برداشته شود؟')) return;
+        changes.delete(draft.id);
+        saveDrafts(getDrafts().filter(entry => entry.id !== draft.id));
+        outbox();
+      }));
+    }
     const text = status === 'pending' ? (draft.sent ? 'ارسال‌شده، در انتظار ثبت در اکسل' : 'در صف ارسال خودکار') : states[status];
     return wrap('panel stack', title, el('p', text), actions);
   });
@@ -528,8 +610,11 @@ lockButton.addEventListener('click', async () => {
   try { await forgetDevice(); }
   catch { return notify('خروج انجام نشد. دوباره تلاش کنید.'); }
   access = undefined;
+  confirmed = empty;
   data = empty;
   drafts = [];
+  changes.clear();
+  document.documentElement.classList.remove('nazanin');
   etag = undefined;
   login();
 });

@@ -2,6 +2,8 @@ export const repository = 'AmirhosseinRezanezhad-lab/inspection-sync-data';
 const endpoint = 'https://api.github.com/repos/' + repository;
 export const changeTitle = 'Inspection change ';
 export const statePath = '/contents/state.enc';
+export const fontPath = '/contents/inspection-font.enc';
+export const maxPacket = 8192;
 export const mobileTokenPattern = /^github_pat_[A-Za-z0-9_]+$/;
 
 export async function github(token, path = '', options = {}) {

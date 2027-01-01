@@ -8,6 +8,12 @@
   --line: #cbdcd6;
 }
 
+:root.nazanin {
+  font-family: "B Nazanin", Tahoma, Arial, sans-serif;
+  font-size: 19px;
+  line-height: 1.5;
+}
+
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; }
@@ -53,6 +59,8 @@ form, .stack { display: grid; gap: 12px; }
 .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .tabs button[aria-pressed="true"] { background: #dceee8; font-weight: bold; border-color: #82ada0; }
 .inline { overflow-wrap: anywhere; min-width: 0; }
+.link-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.link-row a { text-align: left; }
 .report { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; margin: 0; font-family: inherit; }
 .empty { text-align: center; padding: 18px; }
 .chip { background: #fff2ce; border: 1px solid #e9d999; color: #54400d; }
