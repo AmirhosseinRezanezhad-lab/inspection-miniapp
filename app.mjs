@@ -1,7 +1,8 @@
 import { decrypt, encrypt } from './codec.mjs';
-import { changeTitle, fontPath, github, maxPacket, statePath } from './github.mjs';
+import { fontPath, github, maxPacket, statePath } from './github.mjs';
 import { decodePairing, forgetDevice, readDevice, readImage, rememberDevice } from './device.mjs';
 import { project, rowOrder, targetFields } from './mobile-model.mjs';
+import { inspectionCsv, maxCsvRows } from './inspection-csv.mjs';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
@@ -146,7 +147,10 @@ async function acceptState(packet, session) {
   const receipts = new Map((snapshot.receipts ?? []).map(receipt => [receipt.id, receipt]));
   saveDrafts(drafts.map(draft => {
     const receipt = receipts.get(draft.id);
-    return receipt ? { ...draft, state: receipt.state, recordId: receipt.recordId } : draft;
+    if (!receipt) return draft;
+    return receipt.state === 'received'
+      ? { ...draft, received: true }
+      : { ...draft, state: receipt.state, recordId: receipt.recordId };
   }));
   return true;
 }
@@ -215,21 +219,59 @@ function botLink() {
   return link;
 }
 
-async function sendDrafts(session) {
-  for (const draft of getDrafts()) {
-    if (draft.sent || draftState(draft) !== 'pending') continue;
-    let change;
-    try { change = changes.get(draft.id) ?? await decrypt(draft.packet, session.key); } catch { continue; }
-    if (change.id !== draft.id || session !== access || (change.who && change.who !== session.who)) continue;
-    const packet = change.who ? draft.packet : await encrypt({ ...change, who: session.who }, session.key);
-    if (packet.length > maxPacket) continue;
-    const response = await github(session.token, '/issues', {
-      method: 'POST', body: { title: changeTitle + draft.id, body: packet },
-    });
-    if (!response.ok) throw new Error(String(response.status));
-    if (session !== access) return;
-    saveDrafts(getDrafts().map(entry => entry.id === draft.id ? { ...entry, sent: true } : entry));
+function programFor(change) {
+  if (!change) return;
+  if (change.op === 'createProgram') return resolveId(change.id);
+  if (change.body.program) return resolveId(change.body.program);
+  const item = data.items.find(row => row.id === resolveId(change.body.item));
+  return item ? resolveId(item.program) : resolveId(changes.get(change.body.item)?.body.program);
+}
+
+function unsentFor(program) {
+  return drafts.filter(draft => !draft.sent && !draft.received && draftState(draft) === 'pending' &&
+    programFor(changes.get(draft.id)) === program.id);
+}
+
+async function prepareCsv(program) {
+  const session = access;
+  const pending = unsentFor(program);
+  if (!pending.length) return notify('برای این برنامه تغییرِ آمادهٔ ارسال وجود ندارد.');
+  if (pending.length > maxCsvRows) return notify('برای یک فایل، تعداد تغییرات بیش از حد مجاز است.');
+  const manifest = await encrypt({ title: program.title, who: session.who }, session.key);
+  const packets = await Promise.all(pending.map(draft => {
+    const change = changes.get(draft.id);
+    return change.who ? draft.packet : encrypt({ ...change, who: session.who }, session.key);
+  }));
+  if (session !== access) return;
+  const name = 'inspection-' + crypto.randomUUID() + '.csv';
+  const file = new File([inspectionCsv(manifest, packets)], name, { type: 'text/csv' });
+  const download = button('ذخیرهٔ CSV', () => {
+    const url = URL.createObjectURL(file);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    markExported();
+    notify('فایل ذخیره شد. آن را در گفت‌وگوی خصوصی بازوی بازرسی بفرستید.');
+  });
+  const ids = new Set(pending.map(draft => draft.id));
+  function markExported() {
+    saveDrafts(getDrafts().map(draft => ids.has(draft.id) ? { ...draft, exported: true } : draft));
   }
+  const actions = wrap('actions', download);
+  if (navigator.canShare?.({ files: [file] })) actions.prepend(button('اشتراک‌گذاری CSV', async () => {
+    try {
+      await navigator.share({ files: [file] });
+      markExported();
+      notify('دریافت فایل را از پاسخ بازوی بازرسی در بله بررسی کنید.');
+    } catch (error) {
+      if (error.name !== 'AbortError') notify('فایل را ذخیره کنید و به بازوی بازرسی بفرستید.');
+    }
+  }, 'primary'));
+  screen(heading('ارسال CSV', () => programView(program)),
+    wrap('panel stack', el('h2', program.title), el('p', fa.format(pending.length) + ' تغییر آمادهٔ ارسال'),
+      el('p', 'فایل را در گفت‌وگوی خصوصی بازوی بازرسی بفرستید.'), actions, botLink()));
 }
 
 async function synchronize() {
@@ -249,7 +291,6 @@ async function synchronize() {
       } else if (response.status !== 304) {
         throw new Error(String(response.status));
       }
-      await sendDrafts(session);
       if (session === access) {
         const updated = new Date(confirmed.generated);
         syncStatus.textContent = Number.isFinite(updated.getTime()) ? 'دادهٔ اکسل · ' +
@@ -310,7 +351,7 @@ function draftState(draft) {
 
 function pendingButton() {
   const pending = drafts.filter(draft => draftState(draft) === 'pending').length;
-  return button('صف ارسال ' + fa.format(pending), outbox, 'chip');
+  return button('تغییرات ' + fa.format(pending), outbox);
 }
 
 function home() {
@@ -391,14 +432,17 @@ function programView(program) {
       ...(item.after ? [el('small', 'تغییر در صف ثبت')] : [])), badge(item.links.length > 0));
     list.append(row);
   }
-  if (!items.length) list.append(el('p', 'هنوز موردی برای این بخش ثبت نشده است.', 'empty'));
+  if (!items.length) list.append(el('p', 'موردی ثبت نشده است.', 'empty'));
+  const unsent = unsentFor(program).length;
   screen(heading(program.title, home),
-    wrap('panel stack', el('p', [faDigits(program.date), ...program.units, program.place].filter(Boolean).join(' · ')),
+    wrap('stack program-meta', el('p', [faDigits(program.date), ...program.units, program.place].filter(Boolean).join(' · ')),
       ...(program.notes ? [el('p', program.notes, 'inline')] : []),
-      wrap('actions', button('ویرایش برنامه', () => programForm(program)), button('گزارش متنی', () => report(program)))),
+      wrap('actions', button('ویرایش', () => programForm(program)), button('گزارش متنی', () => report(program)))),
     tabs, wrap('line', el('h2', fa.format(unread) + ' مورد ناقص'),
       button(kind === 'archive' ? 'افزودن آرشیو' : 'افزودن خروجی', () => itemForm(program), 'primary')),
-    list, pendingButton());
+    list, wrap('line program-footer', pendingButton(),
+      ...(unsent ? [button('ارسال CSV · ' + fa.format(unsent), () =>
+        prepareCsv(program).catch(error => notify(error.message)), 'primary')] : [])));
   renderLatest = () => programView(program);
 }
 
@@ -494,7 +538,7 @@ function programForm(program) {
     });
 }
 
-function itemForm(program, item) {
+function itemForm(program, item, lastOwner = '') {
   const section = item?.kind ?? kind;
   const typeLabel = section === 'archive' ? 'نوع آرشیو' : 'نوع خروجی';
   const type = select(typeLabel, categoryTypes(section).map(row => ({ title: row.title, value: row.id })), item?.category);
@@ -511,7 +555,7 @@ function itemForm(program, item) {
     type.control.value = item?.category ?? '';
   }
   const detail = input('توضیح تجهیز', item?.detail, { max: 120 });
-  const owner = select('مسئول', data.owners.map(name => ({ title: name, value: name })));
+  const owner = select('مسئول', data.owners.map(name => ({ title: name, value: name })), lastOwner);
   const notes = input('توضیحات داخلی (اختیاری)', item?.notes, { max: 600, multiline: true });
   const another = check('ثبت خروجی دیگری از همین نوع');
   const fields = [type.field, ...(!item ? [owner.field] : []),
@@ -525,9 +569,10 @@ function itemForm(program, item) {
     };
     if (item) Object.assign(body, targetFields('item', item));
     else Object.assign(body, targetFields('program', program), { owner: owner.control.value });
-    const id = await queue(item ? 'editItem' : 'addItem', type.control.selectedOptions[0].textContent + ' · ' + program.title, body);
-    itemView(program, item ?? { id });
-  });
+    await queue(item ? 'editItem' : 'addItem', type.control.selectedOptions[0].textContent + ' · ' + program.title, body);
+    if (item) itemView(program, item);
+    else itemForm(program, undefined, owner.control.value);
+  }, item ? 'ذخیره' : 'ذخیره و ثبت بعدی');
 }
 
 function report(program, section = kind) {
@@ -572,8 +617,7 @@ async function queue(op, title, body) {
   if (session !== access) throw new Error('دوباره وارد مینی‌اپ شوید.');
   changes.set(id, change);
   saveDrafts([...getDrafts(), { id, packet, label }]);
-  notify('ذخیره شد. ثبت در اکسل خودکار انجام می‌شود.');
-  void synchronize();
+  notify('روی گوشی ذخیره شد.');
   return id;
 }
 
@@ -600,7 +644,7 @@ function outbox() {
     const actions = wrap('actions');
     const required = drafts.some(entry => draftState(entry) === 'pending' && entry.id !== draft.id &&
       ['program', 'item', 'after'].some(field => changes.get(entry.id)?.body[field] === draft.id));
-    if (!required && (status !== 'pending' || !draft.sent)) {
+    if (!required && (status !== 'pending' || (!draft.sent && !draft.received))) {
       actions.append(button('برداشتن از صف گوشی', () => {
         if (status === 'pending' && !window.confirm('این درخواست از صف همین گوشی برداشته شود؟')) return;
         changes.delete(draft.id);
@@ -608,7 +652,9 @@ function outbox() {
         outbox();
       }));
     }
-    const text = status === 'pending' ? (draft.sent ? 'ارسال‌شده، در انتظار ثبت در اکسل' : 'در صف ارسال خودکار') : states[status];
+    const text = status === 'pending'
+      ? (draft.sent || draft.received ? 'دریافت شد؛ در انتظار اکسل' : draft.exported ? 'CSV آماده شد؛ در انتظار دریافت از بله' : 'ذخیره‌شده روی گوشی')
+      : states[status];
     return wrap('panel stack', title, el('p', text), actions);
   });
   screen(heading('صف ارسال', home), ...(cards.length ? cards : [el('p', 'صف ارسال خالی است.', 'empty')]));

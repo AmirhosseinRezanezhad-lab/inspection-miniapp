@@ -6,6 +6,7 @@
 !github.mjs
 !device.mjs
 !mobile-model.mjs
+!inspection-csv.mjs
 !jsqr.js
 !jsqr.LICENSE
 !styles.css
