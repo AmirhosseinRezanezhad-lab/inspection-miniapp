@@ -1,5 +1,5 @@
-const cacheName = 'inspection-v2';
-const shell = ['./', './index.html', './app.mjs', './codec.mjs', './styles.css'];
+const cacheName = 'inspection-v3';
+const shell = ['./', './index.html', './app.mjs', './codec.mjs', './github.mjs', './styles.css'];
 const assets = new Set(shell.map(path => new URL(path, self.location.href).href));
 
 self.addEventListener('install', event => {
@@ -15,9 +15,11 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET' || !assets.has(event.request.url)) return;
+  const target = new URL(event.request.url);
+  target.hash = '';
+  if (event.request.method !== 'GET' || !assets.has(target.href)) return;
   event.respondWith(fetch(event.request).then(async response => {
-    if (response.ok) await (await caches.open(cacheName)).put(event.request, response.clone());
+    if (response.ok) await (await caches.open(cacheName)).put(target.href, response.clone());
     return response;
-  }).catch(() => caches.match(event.request)));
+  }).catch(() => caches.match(target.href)));
 });

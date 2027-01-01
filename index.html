@@ -4,23 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#12574e">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.github.com; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>بازرسی برنامه‌ها</title>
   <link rel="stylesheet" href="./styles.css">
-  <script src="https://tapi.bale.ai/miniapp.js" defer></script>
   <script src="./app.mjs" type="module"></script>
 </head>
 <body>
   <header class="bar">
     <div class="brand"><span aria-hidden="true">✓</span> بازرسی برنامه‌ها</div>
-    <button type="button" class="quiet" id="lock" hidden>قفل</button>
+    <div class="actions">
+      <span id="sync-status" role="status"></span>
+      <button type="button" class="quiet" id="lock" hidden>خروج</button>
+    </div>
   </header>
   <main id="app">
     <section class="login panel">
-      <h1>ورود به بازرسی</h1>
-      <form id="unlock">
-        <label>کلید مینی‌اپ <input name="key" type="password" dir="ltr" required autocomplete="current-password"></label>
-        <button class="primary">باز کردن</button>
-      </form>
+      <h1>بازرسی برنامه‌ها</h1>
+      <p>در حال آماده‌سازی مینی‌اپ…</p>
     </section>
   </main>
   <footer id="notice" role="status" aria-live="polite" hidden></footer>

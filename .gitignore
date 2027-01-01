@@ -3,5 +3,6 @@
 !index.html
 !app.mjs
 !codec.mjs
+!github.mjs
 !styles.css
 !sw.js

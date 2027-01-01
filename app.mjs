@@ -1,9 +1,11 @@
 import { decrypt, encrypt } from './codec.mjs';
+import { changeTitle, github, mobileTokenPattern, statePath } from './github.mjs';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const lockButton = document.querySelector('#lock');
-const bale = window.Bale?.WebApp;
+const syncStatus = document.querySelector('#sync-status');
+const accessKey = 'inspection.access.v1';
 const cacheKey = 'inspection.snapshot.v1';
 const draftsKey = 'inspection.drafts.v1';
 const fa = new Intl.NumberFormat('fa-IR');
@@ -12,14 +14,16 @@ const labels = { archive: 'آرشیو', outputs: 'خروجی برنامه' };
 const groups = { 1: 'خروجی‌های رسانه‌ای', 2: 'خروجی‌های مالی', 3: 'سایر خروجی‌ها' };
 const empty = { programs: [], items: [], catalog: [], units: [], owners: [], receipts: [] };
 let data = empty;
-let key = '';
+let access;
 let drafts = [];
 let kind = 'outputs';
 let search = '';
 let onlyMissing = false;
 let toastTimer;
+let etag;
+let running;
+let renderLatest;
 
-try { bale?.ready(); } catch { /* The app also runs in a regular browser. */ }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 
 function el(tag, text = '', classes = '') {
@@ -50,6 +54,7 @@ function notify(text) {
 }
 
 function screen(...children) {
+  renderLatest = undefined;
   app.replaceChildren(wrap('stack', ...children));
   window.scrollTo(0, 0);
 }
@@ -121,55 +126,107 @@ function saveDrafts(updated) {
   drafts = updated;
 }
 
-async function refresh(password, imported) {
-  const cached = localStorage.getItem(cacheKey);
-  const candidate = imported ? imported.trim() : cached;
-  if (!candidate) throw new Error('با فرمان /snapshot فایل را از بازو بگیرید و همین‌جا انتخاب کنید.');
-  let snapshot;
-  try {
-    snapshot = await decrypt(candidate, password);
-  } catch {
-    throw new Error('فایل با این کلید باز نشد.');
-  }
+function launchAccess() {
+  const match = location.hash.match(/(?:^|[&#])inspection=([A-Za-z0-9_-]+)(?=[&#]|$)/);
+  if (match) history.replaceState(null, '', location.pathname + location.search);
+  const stored = sessionStorage.getItem(accessKey);
+  const result = match
+    ? JSON.parse(atob(match[1].replaceAll('-', '+').replaceAll('_', '/')))
+    : stored && JSON.parse(stored);
+  if (!result || !mobileTokenPattern.test(result.token) || !/^[\w-]{24,80}$/.test(result.key) ||
+      !Number.isSafeInteger(result.who) || result.who < 1) return undefined;
+  if (match) sessionStorage.setItem(accessKey, JSON.stringify(result));
+  return result;
+}
+
+async function acceptState(packet, session) {
+  const snapshot = await decrypt(packet, session.key);
   if (snapshot.v !== 1 || !Array.isArray(snapshot.programs) || !Array.isArray(snapshot.items)) throw new Error('فایل بازرسی معتبر نیست.');
-  if (imported) localStorage.setItem(cacheKey, candidate);
+  if (session !== access) return false;
   data = snapshot;
-  return Boolean(imported);
-}
-
-function filePicker() {
-  const control = el('input');
-  control.type = 'file';
-  control.accept = '.enc,application/octet-stream';
-  const field = el('label', 'وارد کردن فایل به‌روز');
-  field.append(control);
-  return { field, control };
-}
-
-async function packetFromFile(file) {
-  if (!file) return undefined;
-  if (file.size > 30 * 1024 * 1024) throw new Error('اندازهٔ فایل بیش از حد مجاز است.');
-  return file.text();
+  return true;
 }
 
 function login() {
   lockButton.hidden = true;
-  data = empty;
-  key = '';
-  drafts = [];
-  const field = input('کلید مینی‌اپ', '', { dir: 'ltr', type: 'password', required: true });
-  field.control.autocomplete = 'current-password';
-  const file = filePicker();
-  formScreen('ورود به بازرسی', null, [field.field, file.field,
-    el('p', 'برای ورود اول، فایل را با فرمان /snapshot از بازوی بازرسی بگیرید.')], async () => {
-    const password = field.control.value.trim();
-    const online = await refresh(password, await packetFromFile(file.control.files[0]));
-    drafts = getDrafts();
-    key = password;
-    lockButton.hidden = false;
-    home();
-    if (!online) notify('نسخهٔ ذخیره‌شده روی گوشی باز شد.');
-  }, 'باز کردن');
+  syncStatus.textContent = '';
+  screen(wrap('login panel stack', el('h1', 'ورود به بازرسی'),
+    el('p', 'در گفت‌وگوی خصوصی بازوی بازرسی، دکمهٔ «بازرسی برنامه‌ها» را بزنید.'),
+    botLink()));
+}
+
+function botLink() {
+  const link = el('a', 'باز کردن بازوی بازرسی');
+  link.href = 'https://ble.ir/check_ghaembot';
+  return link;
+}
+
+async function sendDrafts(session) {
+  for (const draft of getDrafts()) {
+    if (draft.sent || draftState(draft) !== 'pending') continue;
+    let change;
+    try { change = await decrypt(draft.packet, session.key); } catch { continue; }
+    if (change.id !== draft.id || session !== access || (change.who && change.who !== session.who)) continue;
+    const packet = change.who ? draft.packet : await encrypt({ ...change, who: session.who }, session.key);
+    if (packet.length > 4096) continue;
+    const response = await github(session.token, '/issues', {
+      method: 'POST', body: { title: changeTitle + draft.id, body: packet },
+    });
+    if (!response.ok) throw new Error(String(response.status));
+    if (session !== access) return;
+    saveDrafts(getDrafts().map(entry => entry.id === draft.id ? { ...entry, sent: true } : entry));
+  }
+}
+
+async function synchronize() {
+  if (!access || running) return running;
+  const session = access;
+  running = (async () => {
+    try {
+      const response = await github(session.token, statePath, { accept: 'application/vnd.github.raw+json', etag });
+      if (session !== access) return;
+      if (response.ok) {
+        const packet = (await response.text()).trim();
+        if (!await acceptState(packet, session)) return;
+        etag = response.headers.get('etag') ?? undefined;
+        try { localStorage.setItem(cacheKey, packet); } catch { /* Keep rendering the fetched data. */ }
+        if (renderLatest) renderLatest();
+        else if (app.querySelector('.loading')) home();
+      } else if (response.status !== 304) {
+        throw new Error(String(response.status));
+      }
+      await sendDrafts(session);
+      if (session === access) {
+        syncStatus.textContent = 'به‌روز';
+        if (renderLatest === outbox) outbox();
+      }
+    } catch (error) {
+      if (session !== access) return;
+      const denied = ['401', '403', '404'].includes(error.message);
+      syncStatus.textContent = denied ? 'اتصال نیازمند بررسی است' : 'همگام‌سازی در انتظار اتصال';
+      if (app.querySelector('.loading')) {
+        screen(wrap('panel stack loading', el('h1', 'اطلاعات بازرسی در دسترس نیست'),
+          el('p', denied ? 'دکمهٔ جدید بازو را با فرمان /start بگیرید.' : 'بعد از وصل شدن اینترنت دوباره تلاش کنید.'),
+          button('تلاش دوباره', synchronize), botLink()));
+      }
+    }
+  })();
+  try { await running; } finally { running = undefined; }
+}
+
+async function openApp() {
+  try { access = launchAccess(); } catch { access = undefined; }
+  if (!access) return login();
+  lockButton.hidden = false;
+  syncStatus.textContent = 'در حال اتصال';
+  drafts = getDrafts();
+  const previous = localStorage.getItem(cacheKey);
+  if (previous) {
+    try { await acceptState(previous, access); } catch { /* A new launch may use a new key. */ }
+  }
+  if (data === empty) screen(wrap('panel loading', el('p', 'در حال دریافت برنامه‌ها…')));
+  else home();
+  await synchronize();
 }
 
 function programItems(id) {
@@ -220,22 +277,14 @@ function home() {
   find.control.addEventListener('input', renderRows);
   missing.control.addEventListener('change', renderRows);
   renderRows();
-  const sync = button('تازه‌سازی', syncScreen);
+  const sync = button('تازه‌سازی', synchronize);
   screen(heading('پیگیری برنامه‌ها'), totals,
     wrap('actions', button('ثبت برنامه', () => programForm(), 'primary'), pendingButton(), sync),
     wrap('stack panel', find.field, missing.field, list));
-}
-
-function syncScreen() {
-  const file = filePicker();
-  formScreen('تازه‌سازی اطلاعات', home, [
-    el('p', 'برای دریافت فایل به‌روز از بازوی بازرسی، فرمان /snapshot را بفرستید.'),
-    file.field,
-  ], async () => {
-    const fresh = await refresh(key, await packetFromFile(file.control.files[0]));
-    home();
-    notify(fresh ? 'اطلاعات تازه شد.' : 'نسخهٔ ذخیره‌شده نمایش داده می‌شود.');
-  }, 'تازه‌سازی');
+  renderLatest = () => {
+    if (document.activeElement === find.control) renderRows();
+    else home();
+  };
 }
 
 function categoryTypes(section) {
@@ -426,13 +475,13 @@ function report(program) {
 
 async function queue(op, title, body) {
   const id = crypto.randomUUID();
-  const packet = await encrypt({ v: 1, id, op, body }, key);
+  const packet = await encrypt({ v: 1, id, op, body, who: access.who }, access.key);
   if (packet.length > 4096) throw new Error('حجم درخواست زیاد است. توضیحات یا لینک را کوتاه‌تر کنید.');
-  // Store context and its label inside the same encrypted draft.
-  const label = await encrypt({ title: title.trim() }, key);
+  const label = await encrypt({ title: title.trim() }, access.key);
   saveDrafts([...getDrafts(), { id, packet, label }]);
   outbox();
-  notify('درخواست روی گوشی ذخیره شد.');
+  notify('درخواست ذخیره شد و خودکار ارسال می‌شود.');
+  void synchronize();
 }
 
 async function copy(text, message) {
@@ -453,28 +502,32 @@ function outbox() {
   const states = { applied: 'ثبت‌شده در اکسل', conflict: 'اطلاعات تغییر کرده؛ ثبت دوباره لازم است', rejected: 'اکسل درخواست را نپذیرفت', pending: 'در انتظار ثبت' };
   const cards = [...drafts].reverse().map(draft => {
     const title = el('h2', 'درخواست ' + draft.id.slice(0, 8));
-    decrypt(draft.label, key).then(value => { title.textContent = value.title; }).catch(() => {});
+    decrypt(draft.label, access.key).then(value => { title.textContent = value.title; }).catch(() => {});
     const status = draftState(draft);
     const actions = wrap('actions');
-    if (status === 'pending') {
-      if (bale?.sendData && (!bale.isVersionAtLeast || bale.isVersionAtLeast('1.2'))) {
-        actions.append(button('ارسال در بله', () => {
-          if (!navigator.onLine) return notify('اتصال برقرار نیست. درخواست در صف گوشی می‌ماند.');
-          try { bale.sendData(draft.packet); }
-          catch { notify('ارسال مستقیم فعال نیست. بسته را کپی و در گفت‌وگوی ربات ارسال کنید.'); }
-        }, 'primary'));
-      }
-      actions.append(button('کپی بسته برای بله', () => copy(draft.packet, 'بسته کپی شد. آن را در گفت‌وگوی ربات بفرستید.')));
-    }
     actions.append(button('برداشتن از صف گوشی', () => {
       if (status === 'pending' && !window.confirm('این درخواست از صف همین گوشی برداشته شود؟')) return;
       saveDrafts(getDrafts().filter(entry => entry.id !== draft.id));
       outbox();
     }));
-    return wrap('panel stack', title, el('p', states[status]), actions);
+    const text = status === 'pending' ? (draft.sent ? 'ارسال‌شده، در انتظار ثبت در اکسل' : 'در صف ارسال خودکار') : states[status];
+    return wrap('panel stack', title, el('p', text), actions);
   });
   screen(heading('صف ارسال', home), ...(cards.length ? cards : [el('p', 'صف ارسال خالی است.', 'empty')]));
+  renderLatest = outbox;
 }
 
-lockButton.addEventListener('click', login);
-login();
+lockButton.addEventListener('click', () => {
+  sessionStorage.removeItem(accessKey);
+  access = undefined;
+  data = empty;
+  drafts = [];
+  etag = undefined;
+  login();
+});
+addEventListener('online', synchronize);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void synchronize();
+});
+setInterval(() => { if (!document.hidden) void synchronize(); }, 30_000);
+void openApp();
