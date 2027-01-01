@@ -251,7 +251,9 @@ async function synchronize() {
       }
       await sendDrafts(session);
       if (session === access) {
-        syncStatus.textContent = 'به‌روز';
+        const updated = new Date(confirmed.generated);
+        syncStatus.textContent = Number.isFinite(updated.getTime()) ? 'دادهٔ اکسل · ' +
+          new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(updated) : 'همگام‌سازی انجام شد';
         if (renderLatest === outbox) outbox();
       }
     } catch (error) {
@@ -626,8 +628,9 @@ lockButton.addEventListener('click', async () => {
   login();
 });
 addEventListener('online', synchronize);
+addEventListener('focus', synchronize);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void synchronize();
 });
-setInterval(() => { if (!document.hidden) void synchronize(); }, 30_000);
+setInterval(() => { if (!document.hidden) void synchronize(); }, 10_000);
 void openApp();

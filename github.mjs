@@ -13,6 +13,7 @@ export async function github(token, path = '', options = {}) {
   if (etag) headers['If-None-Match'] = etag;
   return fetch(endpoint + path, {
     method, headers, body: body ? JSON.stringify(body) : undefined,
+    cache: 'no-store',
     redirect: 'error', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(15_000),
   });
 }
