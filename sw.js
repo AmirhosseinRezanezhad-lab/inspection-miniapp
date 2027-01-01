@@ -1,5 +1,5 @@
-const cacheName = 'inspection-v3';
-const shell = ['./', './index.html', './app.mjs', './codec.mjs', './github.mjs', './styles.css'];
+const cacheName = 'inspection-v4';
+const shell = ['./', './index.html', './app.mjs', './codec.mjs', './github.mjs', './device.mjs', './jsqr.js', './styles.css'];
 const assets = new Set(shell.map(path => new URL(path, self.location.href).href));
 
 self.addEventListener('install', event => {

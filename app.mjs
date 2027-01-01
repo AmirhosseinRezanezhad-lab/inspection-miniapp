@@ -1,11 +1,11 @@
 import { decrypt, encrypt } from './codec.mjs';
-import { changeTitle, github, mobileTokenPattern, statePath } from './github.mjs';
+import { changeTitle, github, statePath } from './github.mjs';
+import { forgetDevice, readDevice, readImage, rememberDevice } from './device.mjs';
 
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const lockButton = document.querySelector('#lock');
 const syncStatus = document.querySelector('#sync-status');
-const accessKey = 'inspection.access.v1';
 const cacheKey = 'inspection.snapshot.v1';
 const draftsKey = 'inspection.drafts.v1';
 const fa = new Intl.NumberFormat('fa-IR');
@@ -126,19 +126,6 @@ function saveDrafts(updated) {
   drafts = updated;
 }
 
-function launchAccess() {
-  const match = location.hash.match(/(?:^|[&#])inspection=([A-Za-z0-9_-]+)(?=[&#]|$)/);
-  if (match) history.replaceState(null, '', location.pathname + location.search);
-  const stored = sessionStorage.getItem(accessKey);
-  const result = match
-    ? JSON.parse(atob(match[1].replaceAll('-', '+').replaceAll('_', '/')))
-    : stored && JSON.parse(stored);
-  if (!result || !mobileTokenPattern.test(result.token) || !/^[\w-]{24,80}$/.test(result.key) ||
-      !Number.isSafeInteger(result.who) || result.who < 1) return undefined;
-  if (match) sessionStorage.setItem(accessKey, JSON.stringify(result));
-  return result;
-}
-
 async function acceptState(packet, session) {
   const snapshot = await decrypt(packet, session.key);
   if (snapshot.v !== 1 || !Array.isArray(snapshot.programs) || !Array.isArray(snapshot.items)) throw new Error('فایل بازرسی معتبر نیست.');
@@ -150,9 +137,29 @@ async function acceptState(packet, session) {
 function login() {
   lockButton.hidden = true;
   syncStatus.textContent = '';
-  screen(wrap('login panel stack', el('h1', 'ورود به بازرسی'),
-    el('p', 'در گفت‌وگوی خصوصی بازوی بازرسی، دکمهٔ «بازرسی برنامه‌ها» را بزنید.'),
-    botLink()));
+  const image = el('input');
+  image.type = 'file';
+  image.accept = 'image/*';
+  image.setAttribute('capture', 'environment');
+  image.hidden = true;
+  const scan = button('اسکن کد اتصال', () => image.click(), 'primary');
+  image.addEventListener('change', async () => {
+    const file = image.files[0];
+    image.value = '';
+    if (!file) return;
+    scan.disabled = true;
+    try {
+      const device = await readImage(file);
+      await rememberDevice(device);
+      etag = undefined;
+      await openApp();
+    } catch (error) {
+      notify(error.message || 'اتصال گوشی انجام نشد.');
+    } finally { scan.disabled = false; }
+  });
+  screen(wrap('login panel stack', el('h1', 'اتصال گوشی'),
+    el('p', 'یک‌بار از کد اتصالِ بازشده روی لپ‌تاپ عکس بگیرید. برنامه تصویر را روی همین گوشی می‌خواند.'),
+    scan, image));
 }
 
 function botLink() {
@@ -215,7 +222,7 @@ async function synchronize() {
 }
 
 async function openApp() {
-  try { access = launchAccess(); } catch { access = undefined; }
+  try { access = await readDevice(); } catch { access = undefined; }
   if (!access) return login();
   lockButton.hidden = false;
   syncStatus.textContent = 'در حال اتصال';
@@ -517,8 +524,9 @@ function outbox() {
   renderLatest = outbox;
 }
 
-lockButton.addEventListener('click', () => {
-  sessionStorage.removeItem(accessKey);
+lockButton.addEventListener('click', async () => {
+  try { await forgetDevice(); }
+  catch { return notify('خروج انجام نشد. دوباره تلاش کنید.'); }
   access = undefined;
   data = empty;
   drafts = [];

@@ -4,5 +4,8 @@
 !app.mjs
 !codec.mjs
 !github.mjs
+!device.mjs
+!jsqr.js
+!jsqr.LICENSE
 !styles.css
 !sw.js
