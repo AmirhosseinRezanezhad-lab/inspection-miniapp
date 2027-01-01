@@ -1,4 +1,4 @@
-const cacheName = 'inspection-v5';
+const cacheName = 'inspection-v6';
 const shell = ['./', './index.html', './app.mjs', './codec.mjs', './github.mjs', './device.mjs', './mobile-model.mjs', './jsqr.js', './styles.css'];
 const assets = new Set(shell.map(path => new URL(path, self.location.href).href));
 

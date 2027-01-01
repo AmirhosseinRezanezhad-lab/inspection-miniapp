@@ -1,6 +1,6 @@
 import { decrypt, encrypt } from './codec.mjs';
 import { changeTitle, fontPath, github, maxPacket, statePath } from './github.mjs';
-import { forgetDevice, readDevice, readImage, rememberDevice } from './device.mjs';
+import { decodePairing, forgetDevice, readDevice, readImage, rememberDevice } from './device.mjs';
 import { project, rowOrder, targetFields } from './mobile-model.mjs';
 
 const app = document.querySelector('#app');
@@ -177,6 +177,11 @@ async function loadFont(session) {
 function login() {
   lockButton.hidden = true;
   syncStatus.textContent = '';
+  async function pair(device) {
+    await rememberDevice(device);
+    etag = undefined;
+    await openApp();
+  }
   const image = el('input');
   image.type = 'file';
   image.accept = 'image/*';
@@ -189,16 +194,18 @@ function login() {
     if (!file) return;
     scan.disabled = true;
     try {
-      const device = await readImage(file);
-      await rememberDevice(device);
-      etag = undefined;
-      await openApp();
+      await pair(await readImage(file));
     } catch (error) {
       notify(error.message || 'اتصال گوشی انجام نشد.');
     } finally { scan.disabled = false; }
   });
   screen(wrap('login panel stack', el('h1', 'اتصال گوشی'),
-    el('p', 'یک‌بار از کد اتصالِ بازشده روی لپ‌تاپ عکس بگیرید. برنامه تصویر را روی همین گوشی می‌خواند.'),
+    el('p', 'برای اتصال اولیه، کد را وارد کنید یا QR روی لپ‌تاپ را اسکن کنید.'),
+    button('وارد کردن کد اتصال', () => {
+      const field = input('کد اتصال', '', { type: 'password', dir: 'ltr', required: true, max: 506 });
+      field.control.autocomplete = 'off';
+      formScreen('وارد کردن کد اتصال', login, [field.field], () => pair(decodePairing(field.control.value)), 'اتصال گوشی');
+    }, 'primary'),
     scan, image));
 }
 
